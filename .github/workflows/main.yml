@@ -1,3 +1,4 @@
+
 name: Real-Time Tomcat CI-CD Pipeline
 
 on:
@@ -12,7 +13,9 @@ permissions:
 
 jobs:
 
-  # JOB 1 - CLONE
+  # ==================================================
+  # JOB 1 - CLONE SOURCE CODE
+  # ==================================================
   clone:
     name: 1. Clone Source Code
     runs-on: ubuntu-latest
@@ -27,14 +30,17 @@ jobs:
               -czf "$RUNNER_TEMP/source.tar.gz" \
               -C "$GITHUB_WORKSPACE" .
 
-      - name: Upload Source
+      - name: Upload Source Artifact
         uses: actions/upload-artifact@v4
         with:
           name: source-code
           path: ${{ runner.temp }}/source.tar.gz
           retention-days: 7
 
-  # JOB 2 - BUILD
+
+  # ==================================================
+  # JOB 2 - MAVEN BUILD
+  # ==================================================
   build:
     name: 2. Maven Build
     needs: clone
@@ -49,7 +55,7 @@ jobs:
 
       - name: Extract Source
         run: |
-          mkdir app
+          mkdir -p app
           tar -xzf source/source.tar.gz -C app
 
       - name: Setup Java
@@ -59,21 +65,25 @@ jobs:
           java-version: '17'
           cache: maven
 
-      - name: Maven Build
+      - name: Maven Clean Package
         working-directory: app
         run: mvn clean package -DskipTests
 
       - name: Verify WAR
-        run: ls -lh app/target/devops-learning.war
+        run: |
+          ls -lh app/target/devops-learning.war
 
-      - name: Upload WAR
+      - name: Upload WAR Artifact
         uses: actions/upload-artifact@v4
         with:
           name: war-package
           path: app/target/devops-learning.war
           retention-days: 7
 
-  # JOB 3 - TEST
+
+  # ==================================================
+  # JOB 3 - UNIT TESTING
+  # ==================================================
   test:
     name: 3. Unit Testing
     needs: clone
@@ -88,7 +98,7 @@ jobs:
 
       - name: Extract Source
         run: |
-          mkdir app
+          mkdir -p app
           tar -xzf source/source.tar.gz -C app
 
       - name: Setup Java
@@ -105,10 +115,17 @@ jobs:
       - name: Show Test Reports
         if: always()
         run: |
-          find app/target/surefire-reports \
-            -type f -maxdepth 1 2>/dev/null || true
+          if [ -d app/target/surefire-reports ]; then
+            find app/target/surefire-reports \
+              -maxdepth 1 -type f
+          else
+            echo "No Surefire reports found."
+          fi
 
+
+  # ==================================================
   # JOB 4 - DOCKER BUILD AND PUSH
+  # ==================================================
   docker:
     name: 4. Docker Build and Push
     needs: [build, test]
@@ -127,6 +144,7 @@ jobs:
       - name: Prepare Docker Build
         run: |
           cp release/devops-learning.war ./devops-learning.war
+          ls -lh devops-learning.war
 
       - name: Docker Hub Login
         uses: docker/login-action@v3
@@ -143,7 +161,10 @@ jobs:
             ${{ secrets.DOCKERHUB_USERNAME }}/devops-learning:${{ github.sha }}
             ${{ secrets.DOCKERHUB_USERNAME }}/devops-learning:latest
 
+
+  # ==================================================
   # JOB 5 - PUBLISH RELEASE ARTIFACT
+  # ==================================================
   upload:
     name: 5. Publish WAR Artifact
     needs: [build, test, docker]
@@ -156,6 +177,10 @@ jobs:
           name: war-package
           path: release
 
+      - name: Verify Release WAR
+        run: |
+          ls -lh release/devops-learning.war
+
       - name: Publish Release WAR
         uses: actions/upload-artifact@v4
         with:
@@ -163,23 +188,38 @@ jobs:
           path: release/devops-learning.war
           retention-days: 30
 
-  # JOB 6 - APPROVAL, DEPLOYMENT AND ROLLBACK
+
+  # ==================================================
+  # JOB 6 - APPROVAL + PRODUCTION DEPLOYMENT
+  # ==================================================
   deploy:
-    name: 6. Production Deployment
+    name: 6. Approval and Production Deployment
     needs: upload
     runs-on: ubuntu-latest
 
+    # GitHub pauses this job until production approval.
     environment:
       name: production
 
     steps:
+
+      # ----------------------------------------------
+      # DOWNLOAD NEW WAR
+      # ----------------------------------------------
       - name: Download New WAR
         uses: actions/download-artifact@v4
         with:
           name: release-war
           path: current
 
-      # Retrieve the WAR from the previous successful run
+      - name: Verify New WAR
+        run: |
+          ls -lh current/devops-learning.war
+
+
+      # ----------------------------------------------
+      # RETRIEVE PREVIOUS SUCCESSFUL WAR
+      # ----------------------------------------------
       - name: Retrieve Previous Successful WAR
         id: previous
         env:
@@ -217,15 +257,23 @@ jobs:
               --name release-war \
               --dir previous; then
 
-            echo "available=true" >> "$GITHUB_OUTPUT"
-            echo "Previous WAR retrieved."
+            if [ -f previous/devops-learning.war ]; then
+              echo "available=true" >> "$GITHUB_OUTPUT"
+              echo "Previous WAR retrieved."
+            else
+              echo "available=false" >> "$GITHUB_OUTPUT"
+              echo "Previous WAR file not found."
+            fi
 
           else
             echo "available=false" >> "$GITHUB_OUTPUT"
-            echo "Previous WAR artifact not available."
+            echo "Previous WAR artifact unavailable."
           fi
 
-      # Deploy new WAR through Tomcat Manager text API
+
+      # ----------------------------------------------
+      # DEPLOY NEW WAR TO TOMCAT
+      # ----------------------------------------------
       - name: Deploy New WAR
         id: deploy_new
         env:
@@ -246,7 +294,12 @@ jobs:
 
           echo "$RESPONSE" | grep -q "^OK"
 
-      # Verify deployed application
+          echo "New WAR deployed successfully."
+
+
+      # ----------------------------------------------
+      # VERIFY DEPLOYMENT
+      # ----------------------------------------------
       - name: Verify Deployment
         env:
           TOMCAT_URL: ${{ secrets.TOMCAT_URL }}
@@ -254,6 +307,8 @@ jobs:
           set -e
 
           BASE_URL="${TOMCAT_URL%/manager/text}"
+
+          echo "Checking application health..."
 
           curl --fail --show-error \
             --retry 10 \
@@ -263,7 +318,10 @@ jobs:
 
           echo "Application verified successfully."
 
-      # If deployment OR verification fails, restore previous WAR
+
+      # ----------------------------------------------
+      # AUTOMATIC ROLLBACK
+      # ----------------------------------------------
       - name: Automatic Rollback
         if: failure() && steps.previous.outputs.available == 'true'
         env:
@@ -274,6 +332,7 @@ jobs:
           set -e
           set +x
 
+          echo "Deployment failed!"
           echo "Restoring previous successful WAR..."
 
           RESPONSE=$(curl --fail-with-body \
@@ -283,17 +342,35 @@ jobs:
             "$TOMCAT_URL/deploy?path=/myapp&update=true")
 
           echo "$RESPONSE"
+
           echo "$RESPONSE" | grep -q "^OK"
 
           echo "Rollback completed."
 
+          BASE_URL="${TOMCAT_URL%/manager/text}"
+
+          curl --fail --show-error \
+            --retry 10 \
+            --retry-delay 5 \
+            --retry-connrefused \
+            "$BASE_URL/myapp/"
+
+          echo "Previous application is healthy."
+
+
+      # ----------------------------------------------
+      # ROLLBACK UNAVAILABLE
+      # ----------------------------------------------
       - name: Rollback Not Available
         if: failure() && steps.previous.outputs.available != 'true'
         run: |
           echo "No previous WAR artifact is available."
           echo "Manual recovery may be required."
 
+
+  # ==================================================
   # JOB 7 - EMAIL NOTIFICATION
+  # ==================================================
   notify:
     name: 7. Email Notification
     needs: [build, test, docker, upload, deploy]
@@ -301,19 +378,24 @@ jobs:
     runs-on: ubuntu-latest
 
     steps:
+
       - name: Send Pipeline Notification
         uses: dawidd6/action-send-mail@v4
         with:
           server_address: smtp.gmail.com
           server_port: 465
           secure: true
+
           username: ${{ secrets.SMTP_USERNAME }}
           password: ${{ secrets.SMTP_PASSWORD }}
+
           subject: "CI/CD Pipeline Completed - ${{ github.repository }}"
+
           to: ${{ secrets.EMAIL_TO }}
           from: GitHub Actions
+
           body: |
-            GitHub Actions CI/CD pipeline completed.
+            GitHub Actions CI/CD Pipeline Completed.
 
             Repository: ${{ github.repository }}
             Branch: ${{ github.ref_name }}
@@ -325,5 +407,7 @@ jobs:
             Artifact: ${{ needs.upload.result }}
             Deployment: ${{ needs.deploy.result }}
 
-            Workflow:
+            Workflow Execution:
             ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+
+        
