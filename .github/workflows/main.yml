@@ -1,33 +1,76 @@
 
-name: Maven CI Pipeline
+name: GitHub Actions Tomcat Deployment
 
 on:
   push:
-    branches: [main]
+    branches:
+      - main
 
-  pull_request:
-    branches: [main]
+  workflow_dispatch:
 
 jobs:
+
+  # JOB 1 - Build
   build:
+    name: Maven Build
     runs-on: ubuntu-latest
 
     steps:
+
       - name: Checkout Code
         uses: actions/checkout@v4
 
       - name: Setup Java
-        uses: actions/setup-java@v5
+        uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: '17'
           cache: maven
 
-      - name: Build Maven Application
+      - name: Maven Build
         run: mvn clean package
 
-      - name: Upload Build Artifact
+      - name: Verify WAR
+        run: ls -lh target/myapp.war
+
+      - name: Upload WAR
         uses: actions/upload-artifact@v4
         with:
-          name: application-build
-          path: target/*.war
+          name: myapp-war
+          path: target/myapp.war
+
+  # JOB 2 - Deploy
+  deploy:
+    name: Deploy to Tomcat
+    needs: build
+
+    # Self-hosted runner installed on EC2
+    runs-on: self-hosted
+
+    steps:
+
+      - name: Download WAR
+        uses: actions/download-artifact@v4
+        with:
+          name: myapp-war
+          path: deploy
+
+      - name: Deploy WAR to Tomcat Manager
+        env:
+          TOMCAT_URL: ${{ secrets.TOMCAT_URL }}
+          TOMCAT_USERNAME: ${{ secrets.TOMCAT_USERNAME }}
+          TOMCAT_PASSWORD: ${{ secrets.TOMCAT_PASSWORD }}
+
+        run: |
+          set +x
+
+          curl --fail-with-body \
+            --silent --show-error \
+            --netrc-file <(printf 'machine localhost login %s password %s\n' "$TOMCAT_USERNAME" "$TOMCAT_PASSWORD") \
+            --upload-file deploy/myapp.war \
+            "$TOMCAT_URL/deploy?path=/myapp&update=true"
+
+      - name: Verify Application
+        run: |
+          curl -f http:// ${{ secrets.TOMCAT_URL }}:8080/myapp/
+          echo "Deployment successful!"
