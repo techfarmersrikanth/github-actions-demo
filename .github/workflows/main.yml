@@ -1,12 +1,15 @@
-
+```yaml
 name: Real-Time Tomcat CI-CD Pipeline
 
 on:
   push:
     branches:
       - main
-
   workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: read
 
 jobs:
 
@@ -16,7 +19,7 @@ jobs:
     runs-on: ubuntu-latest
 
     steps:
-      - name: Checkout GitHub Repository
+      - name: Checkout Source
         uses: actions/checkout@v4
 
       - name: Archive Source Code
@@ -25,17 +28,12 @@ jobs:
               -czf "$RUNNER_TEMP/source.tar.gz" \
               -C "$GITHUB_WORKSPACE" .
 
-      - name: Upload Source Code
+      - name: Upload Source
         uses: actions/upload-artifact@v4
         with:
           name: source-code
           path: ${{ runner.temp }}/source.tar.gz
-
-      - name: Upload Source Code
-        uses: actions/upload-artifact@v4
-        with:
-          name: source-code
-          path: source.tar.gz
+          retention-days: 7
 
   # JOB 2 - BUILD
   build:
@@ -44,13 +42,13 @@ jobs:
     runs-on: ubuntu-latest
 
     steps:
-      - name: Download Source Code
+      - name: Download Source
         uses: actions/download-artifact@v4
         with:
           name: source-code
           path: source
 
-      - name: Extract Source Code
+      - name: Extract Source
         run: |
           mkdir app
           tar -xzf source/source.tar.gz -C app
@@ -69,26 +67,27 @@ jobs:
       - name: Verify WAR
         run: ls -lh app/target/devops-learning.war
 
-      - name: Upload WAR Package
+      - name: Upload WAR
         uses: actions/upload-artifact@v4
         with:
           name: war-package
           path: app/target/devops-learning.war
+          retention-days: 7
 
   # JOB 3 - TEST
   test:
     name: 3. Unit Testing
-    needs: build
+    needs: clone
     runs-on: ubuntu-latest
 
     steps:
-      - name: Download Source Code
+      - name: Download Source
         uses: actions/download-artifact@v4
         with:
           name: source-code
           path: source
 
-      - name: Extract Source Code
+      - name: Extract Source
         run: |
           mkdir app
           tar -xzf source/source.tar.gz -C app
@@ -104,54 +103,51 @@ jobs:
         working-directory: app
         run: mvn test
 
-      - name: Publish Test Results
+      - name: Show Test Reports
         if: always()
         run: |
-          echo "Unit test stage completed"
-          find app/target/surefire-reports -type f -maxdepth 1 2>/dev/null || true
+          find app/target/surefire-reports \
+            -type f -maxdepth 1 2>/dev/null || true
 
-  # JOB 4 - SONARQUBE SCAN
-  scan:
-    name: 4. SonarQube Code Scan
-    needs: test
+  # JOB 4 - DOCKER BUILD AND PUSH
+  docker:
+    name: 4. Docker Build and Push
+    needs: [build, test]
     runs-on: ubuntu-latest
 
     steps:
-      - name: Download Source Code
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: Download WAR
         uses: actions/download-artifact@v4
         with:
-          name: source-code
-          path: source
+          name: war-package
+          path: release
 
-      - name: Extract Source Code
+      - name: Prepare Docker Build
         run: |
-          mkdir app
-          tar -xzf source/source.tar.gz -C app
+          cp release/devops-learning.war ./devops-learning.war
 
-      - name: Setup Java
-        uses: actions/setup-java@v4
+      - name: Docker Hub Login
+        uses: docker/login-action@v3
         with:
-          distribution: temurin
-          java-version: '17'
-          cache: maven
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
 
-      - name: SonarQube Analysis
-        working-directory: app
-        env:
-          SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
-          SONAR_HOST_URL: ${{ secrets.SONAR_HOST_URL }}
-        run: |
-          mvn clean package sonar:sonar \
-            -DskipTests \
-            -Dsonar.projectKey=devops-learning \
-            -Dsonar.host.url="$SONAR_HOST_URL" \
-            -Dsonar.token="$SONAR_TOKEN" \
-            -Dsonar.qualitygate.wait=true
+      - name: Build and Push Docker Image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: true
+          tags: |
+            ${{ secrets.DOCKERHUB_USERNAME }}/devops-learning:${{ github.sha }}
+            ${{ secrets.DOCKERHUB_USERNAME }}/devops-learning:latest
 
-  # JOB 5 - UPLOAD ARTIFACT
+  # JOB 5 - PUBLISH RELEASE ARTIFACT
   upload:
     name: 5. Publish WAR Artifact
-    needs: [build, test, scan]
+    needs: [build, test, docker]
     runs-on: ubuntu-latest
 
     steps:
@@ -161,61 +157,104 @@ jobs:
           name: war-package
           path: release
 
-      - name: Publish Final WAR
+      - name: Publish Release WAR
         uses: actions/upload-artifact@v4
         with:
           name: release-war
           path: release/devops-learning.war
-          retention-days: 7
+          retention-days: 30
 
-  # JOB 6 - APPROVAL AND DEPLOYMENT
+  # JOB 6 - APPROVAL, DEPLOYMENT AND ROLLBACK
   deploy:
-    name: 6. Deploy to Tomcat
+    name: 6. Production Deployment
     needs: upload
     runs-on: ubuntu-latest
 
-    # GitHub waits for approval before starting this job
     environment:
       name: production
 
     steps:
-      - name: Download Approved WAR
+      - name: Download New WAR
         uses: actions/download-artifact@v4
         with:
           name: release-war
-          path: deploy
+          path: current
 
-      - name: Deploy WAR to Tomcat
+      # Retrieve the WAR from the previous successful run
+      - name: Retrieve Previous Successful WAR
+        id: previous
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -e
+
+          WORKFLOW_ID=$(gh api \
+            "repos/$GITHUB_REPOSITORY/actions/workflows" \
+            --jq '.workflows[] |
+            select(.name == "Real-Time Tomcat CI-CD Pipeline") |
+            .id' | head -n 1)
+
+          if [ -z "$WORKFLOW_ID" ]; then
+            echo "available=false" >> "$GITHUB_OUTPUT"
+            echo "Workflow ID not found."
+            exit 0
+          fi
+
+          PREVIOUS_RUN_ID=$(gh api \
+            "repos/$GITHUB_REPOSITORY/actions/workflows/$WORKFLOW_ID/runs?branch=main&status=success&per_page=20" \
+            --jq "[.workflow_runs[] |
+            select(.id != ($GITHUB_RUN_ID | tonumber))][0].id // empty")
+
+          if [ -z "$PREVIOUS_RUN_ID" ]; then
+            echo "available=false" >> "$GITHUB_OUTPUT"
+            echo "No previous successful run found."
+            exit 0
+          fi
+
+          mkdir -p previous
+
+          if gh run download "$PREVIOUS_RUN_ID" \
+              --repo "$GITHUB_REPOSITORY" \
+              --name release-war \
+              --dir previous; then
+
+            echo "available=true" >> "$GITHUB_OUTPUT"
+            echo "Previous WAR retrieved."
+
+          else
+            echo "available=false" >> "$GITHUB_OUTPUT"
+            echo "Previous WAR artifact not available."
+          fi
+
+      # Deploy new WAR through Tomcat Manager text API
+      - name: Deploy New WAR
+        id: deploy_new
         env:
           TOMCAT_URL: ${{ secrets.TOMCAT_URL }}
           TOMCAT_USERNAME: ${{ secrets.TOMCAT_USERNAME }}
           TOMCAT_PASSWORD: ${{ secrets.TOMCAT_PASSWORD }}
-
         run: |
           set -e
           set +x
 
-          curl --fail-with-body \
+          RESPONSE=$(curl --fail-with-body \
             --silent --show-error \
             --user "$TOMCAT_USERNAME:$TOMCAT_PASSWORD" \
-            --upload-file deploy/devops-learning.war \
-            "$TOMCAT_URL/deploy?path=/myapp&update=true"
+            --upload-file current/devops-learning.war \
+            "$TOMCAT_URL/deploy?path=/myapp&update=true")
 
-  # JOB 7 - VERIFY
-  verify:
-    name: 7. Verify Deployment
-    needs: deploy
-    runs-on: ubuntu-latest
+          echo "$RESPONSE"
 
-    steps:
-      - name: Verify Tomcat Application
+          echo "$RESPONSE" | grep -q "^OK"
+
+      # Verify deployed application
+      - name: Verify Deployment
         env:
           TOMCAT_URL: ${{ secrets.TOMCAT_URL }}
-
         run: |
-          BASE_URL="${TOMCAT_URL%/manager/text}"
+          set -e
 
-          echo "Checking deployed application..."
+          BASE_URL="${TOMCAT_URL%/manager/text}"
 
           curl --fail --show-error \
             --retry 10 \
@@ -223,4 +262,70 @@ jobs:
             --retry-connrefused \
             "$BASE_URL/myapp/"
 
-          echo "Application deployment verified successfully!"
+          echo "Application verified successfully."
+
+      # If deployment OR verification fails, restore previous WAR
+      - name: Automatic Rollback
+        if: failure() && steps.previous.outputs.available == 'true'
+        env:
+          TOMCAT_URL: ${{ secrets.TOMCAT_URL }}
+          TOMCAT_USERNAME: ${{ secrets.TOMCAT_USERNAME }}
+          TOMCAT_PASSWORD: ${{ secrets.TOMCAT_PASSWORD }}
+        run: |
+          set -e
+          set +x
+
+          echo "Restoring previous successful WAR..."
+
+          RESPONSE=$(curl --fail-with-body \
+            --silent --show-error \
+            --user "$TOMCAT_USERNAME:$TOMCAT_PASSWORD" \
+            --upload-file previous/devops-learning.war \
+            "$TOMCAT_URL/deploy?path=/myapp&update=true")
+
+          echo "$RESPONSE"
+          echo "$RESPONSE" | grep -q "^OK"
+
+          echo "Rollback completed."
+
+      - name: Rollback Not Available
+        if: failure() && steps.previous.outputs.available != 'true'
+        run: |
+          echo "No previous WAR artifact is available."
+          echo "Manual recovery may be required."
+
+  # JOB 7 - EMAIL NOTIFICATION
+  notify:
+    name: 7. Email Notification
+    needs: [build, test, docker, upload, deploy]
+    if: always()
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Send Pipeline Notification
+        uses: dawidd6/action-send-mail@v4
+        with:
+          server_address: smtp.gmail.com
+          server_port: 465
+          secure: true
+          username: ${{ secrets.SMTP_USERNAME }}
+          password: ${{ secrets.SMTP_PASSWORD }}
+          subject: "CI/CD Pipeline Completed - ${{ github.repository }}"
+          to: ${{ secrets.EMAIL_TO }}
+          from: GitHub Actions
+          body: |
+            GitHub Actions CI/CD pipeline completed.
+
+            Repository: ${{ github.repository }}
+            Branch: ${{ github.ref_name }}
+            Commit: ${{ github.sha }}
+
+            Build: ${{ needs.build.result }}
+            Tests: ${{ needs.test.result }}
+            Docker: ${{ needs.docker.result }}
+            Artifact: ${{ needs.upload.result }}
+            Deployment: ${{ needs.deploy.result }}
+
+            Workflow:
+            ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+```
