@@ -1,5 +1,5 @@
 
-name: GitHub Actions Tomcat Deployment
+name: Real-Time Tomcat CI-CD Pipeline
 
 on:
   push:
@@ -10,15 +10,41 @@ on:
 
 jobs:
 
-  # JOB 1 - Build
-  build:
-    name: Maven Build
+  # JOB 1 - CLONE
+  clone:
+    name: 1. Clone Source Code
     runs-on: ubuntu-latest
 
     steps:
-
-      - name: Checkout Code
+      - name: Checkout GitHub Repository
         uses: actions/checkout@v4
+
+      - name: Archive Source Code
+        run: tar --exclude=.git --exclude=source.tar.gz -czf source.tar.gz .
+
+      - name: Upload Source Code
+        uses: actions/upload-artifact@v4
+        with:
+          name: source-code
+          path: source.tar.gz
+
+  # JOB 2 - BUILD
+  build:
+    name: 2. Maven Build
+    needs: clone
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Download Source Code
+        uses: actions/download-artifact@v4
+        with:
+          name: source-code
+          path: source
+
+      - name: Extract Source Code
+        run: |
+          mkdir app
+          tar -xzf source/source.tar.gz -C app
 
       - name: Setup Java
         uses: actions/setup-java@v4
@@ -28,32 +54,129 @@ jobs:
           cache: maven
 
       - name: Maven Build
-        run: mvn clean package
+        working-directory: app
+        run: mvn clean package -DskipTests
 
       - name: Verify WAR
-        run: ls -lh target/devops-learning.war
+        run: ls -lh app/target/devops-learning.war
 
-      - name: Upload WAR
+      - name: Upload WAR Package
         uses: actions/upload-artifact@v4
         with:
-          name: devops-learning-war
-          path: target/devops-learning.war
+          name: war-package
+          path: app/target/devops-learning.war
 
-  # JOB 2 - Deploy
-  deploy:
-    name: Deploy to Tomcat
+  # JOB 3 - TEST
+  test:
+    name: 3. Unit Testing
     needs: build
     runs-on: ubuntu-latest
 
     steps:
+      - name: Download Source Code
+        uses: actions/download-artifact@v4
+        with:
+          name: source-code
+          path: source
 
+      - name: Extract Source Code
+        run: |
+          mkdir app
+          tar -xzf source/source.tar.gz -C app
+
+      - name: Setup Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+          cache: maven
+
+      - name: Execute Unit Tests
+        working-directory: app
+        run: mvn test
+
+      - name: Publish Test Results
+        if: always()
+        run: |
+          echo "Unit test stage completed"
+          find app/target/surefire-reports -type f -maxdepth 1 2>/dev/null || true
+
+  # JOB 4 - SONARQUBE SCAN
+  scan:
+    name: 4. SonarQube Code Scan
+    needs: test
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Download Source Code
+        uses: actions/download-artifact@v4
+        with:
+          name: source-code
+          path: source
+
+      - name: Extract Source Code
+        run: |
+          mkdir app
+          tar -xzf source/source.tar.gz -C app
+
+      - name: Setup Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+          cache: maven
+
+      - name: SonarQube Analysis
+        working-directory: app
+        env:
+          SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
+          SONAR_HOST_URL: ${{ secrets.SONAR_HOST_URL }}
+        run: |
+          mvn clean package sonar:sonar \
+            -DskipTests \
+            -Dsonar.projectKey=devops-learning \
+            -Dsonar.host.url="$SONAR_HOST_URL" \
+            -Dsonar.token="$SONAR_TOKEN" \
+            -Dsonar.qualitygate.wait=true
+
+  # JOB 5 - UPLOAD ARTIFACT
+  upload:
+    name: 5. Publish WAR Artifact
+    needs: [build, test, scan]
+    runs-on: ubuntu-latest
+
+    steps:
       - name: Download WAR
         uses: actions/download-artifact@v4
         with:
-          name: devops-learning-war
+          name: war-package
+          path: release
+
+      - name: Publish Final WAR
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-war
+          path: release/devops-learning.war
+          retention-days: 7
+
+  # JOB 6 - APPROVAL AND DEPLOYMENT
+  deploy:
+    name: 6. Deploy to Tomcat
+    needs: upload
+    runs-on: ubuntu-latest
+
+    # GitHub waits for approval before starting this job
+    environment:
+      name: production
+
+    steps:
+      - name: Download Approved WAR
+        uses: actions/download-artifact@v4
+        with:
+          name: release-war
           path: deploy
 
-      - name: Deploy WAR to Tomcat Manager
+      - name: Deploy WAR to Tomcat
         env:
           TOMCAT_URL: ${{ secrets.TOMCAT_URL }}
           TOMCAT_USERNAME: ${{ secrets.TOMCAT_USERNAME }}
@@ -69,15 +192,26 @@ jobs:
             --upload-file deploy/devops-learning.war \
             "$TOMCAT_URL/deploy?path=/myapp&update=true"
 
-      - name: Verify Application
+  # JOB 7 - VERIFY
+  verify:
+    name: 7. Verify Deployment
+    needs: deploy
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Verify Tomcat Application
         env:
           TOMCAT_URL: ${{ secrets.TOMCAT_URL }}
+
         run: |
           BASE_URL="${TOMCAT_URL%/manager/text}"
 
-          sleep 5
+          echo "Checking deployed application..."
 
           curl --fail --show-error \
+            --retry 10 \
+            --retry-delay 5 \
+            --retry-connrefused \
             "$BASE_URL/myapp/"
 
-          echo "Deployment successful!"
+          echo "Application deployment verified successfully!"
