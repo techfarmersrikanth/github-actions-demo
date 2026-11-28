@@ -20,7 +20,16 @@ jobs:
         uses: actions/checkout@v4
 
       - name: Archive Source Code
-        run: tar --exclude=.git --exclude=source.tar.gz -czf source.tar.gz .
+        run: |
+          tar --exclude=.git \
+              -czf "$RUNNER_TEMP/source.tar.gz" \
+              -C "$GITHUB_WORKSPACE" .
+
+      - name: Upload Source Code
+        uses: actions/upload-artifact@v4
+        with:
+          name: source-code
+          path: ${{ runner.temp }}/source.tar.gz
 
       - name: Upload Source Code
         uses: actions/upload-artifact@v4
