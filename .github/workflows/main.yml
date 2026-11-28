@@ -1,0 +1,45 @@
+
+name: My First CI Pipeline
+
+# Trigger workflow when code is pushed to main
+on:
+  push:
+    branches:
+      - main
+
+# Workflow jobs
+jobs:
+
+  # First job
+  build:
+    name: Build Application
+    runs-on: ubuntu-latest
+
+    steps:
+
+      # Step 1: Checkout source code
+      - name: Checkout Code
+        uses: actions/checkout@v4
+
+      # Step 2: Display welcome message
+      - name: Welcome
+        run: echo "Welcome to GitHub Actions"
+
+      # Step 3: Check Linux version
+      - name: Linux Version
+        run: uname -a
+
+      # Step 4: Check Java
+      - name: Install Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      # Step 5: Verify Java
+      - name: Java Version
+        run: java -version
+
+      # Step 6: Display success message
+      - name: Build Complete
+        run: echo "GitHub Actions pipeline completed"
