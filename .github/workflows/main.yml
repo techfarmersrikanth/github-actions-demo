@@ -43,16 +43,14 @@ jobs:
   deploy:
     name: Deploy to Tomcat
     needs: build
-
-    # Self-hosted runner installed on EC2
-    runs-on: self-hosted
+    runs-on: ubuntu-latest
 
     steps:
 
       - name: Download WAR
         uses: actions/download-artifact@v4
         with:
-          name: myapp-war
+          name: devops-learning-war
           path: deploy
 
       - name: Deploy WAR to Tomcat Manager
@@ -62,15 +60,24 @@ jobs:
           TOMCAT_PASSWORD: ${{ secrets.TOMCAT_PASSWORD }}
 
         run: |
+          set -e
           set +x
 
           curl --fail-with-body \
             --silent --show-error \
-            --netrc-file <(printf 'machine localhost login %s password %s\n' "$TOMCAT_USERNAME" "$TOMCAT_PASSWORD") \
+            --user "$TOMCAT_USERNAME:$TOMCAT_PASSWORD" \
             --upload-file deploy/devops-learning.war \
             "$TOMCAT_URL/deploy?path=/myapp&update=true"
 
       - name: Verify Application
+        env:
+          TOMCAT_URL: ${{ secrets.TOMCAT_URL }}
         run: |
-          curl -f http:// ${{ secrets.TOMCAT_URL }}:8080/devops-learning/
+          BASE_URL="${TOMCAT_URL%/manager/text}"
+
+          sleep 5
+
+          curl --fail --show-error \
+            "$BASE_URL/myapp/"
+
           echo "Deployment successful!"
