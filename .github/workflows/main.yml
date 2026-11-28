@@ -1,45 +1,33 @@
 
-name: My First CI Pipeline
+name: Maven CI Pipeline
 
-# Trigger workflow when code is pushed to main
 on:
   push:
-    branches:
-      - main
+    branches: [main]
 
-# Workflow jobs
+  pull_request:
+    branches: [main]
+
 jobs:
-
-  # First job
   build:
-    name: Build Application
     runs-on: ubuntu-latest
 
     steps:
-
-      # Step 1: Checkout source code
       - name: Checkout Code
         uses: actions/checkout@v4
 
-      # Step 2: Display welcome message
-      - name: Welcome
-        run: echo "Welcome to GitHub Actions"
-
-      # Step 3: Check Linux version
-      - name: Linux Version
-        run: uname -a
-
-      # Step 4: Check Java
-      - name: Install Java
-        uses: actions/setup-java@v4
+      - name: Setup Java
+        uses: actions/setup-java@v5
         with:
           distribution: temurin
           java-version: '17'
+          cache: maven
 
-      # Step 5: Verify Java
-      - name: Java Version
-        run: java -version
+      - name: Build Maven Application
+        run: mvn clean package
 
-      # Step 6: Display success message
-      - name: Build Complete
-        run: echo "GitHub Actions pipeline completed"
+      - name: Upload Build Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: application-build
+          path: target/*.war
