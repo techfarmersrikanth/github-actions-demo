@@ -31,13 +31,13 @@ jobs:
         run: mvn clean package
 
       - name: Verify WAR
-        run: ls -lh target/myapp.war
+        run: ls -lh target/devops-learning.war
 
       - name: Upload WAR
         uses: actions/upload-artifact@v4
         with:
-          name: myapp-war
-          path: target/myapp.war
+          name: devops-learning-war
+          path: target/devops-learning.war
 
   # JOB 2 - Deploy
   deploy:
@@ -67,10 +67,10 @@ jobs:
           curl --fail-with-body \
             --silent --show-error \
             --netrc-file <(printf 'machine localhost login %s password %s\n' "$TOMCAT_USERNAME" "$TOMCAT_PASSWORD") \
-            --upload-file deploy/myapp.war \
+            --upload-file deploy/devops-learning.war \
             "$TOMCAT_URL/deploy?path=/myapp&update=true"
 
       - name: Verify Application
         run: |
-          curl -f http:// ${{ secrets.TOMCAT_URL }}:8080/myapp/
+          curl -f http:// ${{ secrets.TOMCAT_URL }}:8080/devops-learning/
           echo "Deployment successful!"
